@@ -14,6 +14,8 @@ import ccxt.pro as ccxtpro
 import config
 import database
 import notifier
+import orderbook
+import terminal_output
 from network import create_http_session
 
 logger = logging.getLogger(__name__)
@@ -38,65 +40,9 @@ class SpreadOpportunity:
     base_amount: float
 
 
-def calc_avg_buy_from_asks(
-    asks: List[List[float]],
-    volume_usdt: float,
-) -> Optional[Tuple[float, float]]:
-    """
-    Рассчитывает среднюю цену покупки (VWAP) по стороне asks для заданного объёма в USDT.
-
-    Проходит ордер за ордером вглубь стакана, пока не наберёт volume_usdt.
-    Возвращает (средняя_цена, количество_базы) или None, если ликвидности недостаточно.
-    """
-    remaining_usdt = volume_usdt
-    total_base = 0.0
-    total_cost = 0.0
-
-    for price, amount in asks:
-        level_usdt = price * amount
-        if level_usdt >= remaining_usdt:
-            base_bought = remaining_usdt / price
-            total_base += base_bought
-            total_cost += remaining_usdt
-            remaining_usdt = 0.0
-            break
-
-        total_base += amount
-        total_cost += level_usdt
-        remaining_usdt -= level_usdt
-
-    if remaining_usdt > 0 or total_base <= 0:
-        return None
-
-    return total_cost / total_base, total_base
-
-
-def calc_avg_sell_to_bids(
-    bids: List[List[float]],
-    base_amount: float,
-) -> Optional[float]:
-    """
-    Рассчитывает среднюю цену продажи (VWAP) по стороне bids для заданного объёма базы.
-
-    Проходит ордер за ордером вглубь стакана, пока не продаст base_amount монет.
-    Возвращает среднюю цену или None, если ликвидности недостаточно.
-    """
-    remaining_base = base_amount
-    total_usdt = 0.0
-
-    for price, amount in bids:
-        if amount >= remaining_base:
-            total_usdt += remaining_base * price
-            remaining_base = 0.0
-            break
-
-        total_usdt += amount * price
-        remaining_base -= amount
-
-    if remaining_base > 0 or base_amount <= 0:
-        return None
-
-    return total_usdt / base_amount
+# Re-export для обратной совместимости
+calc_avg_buy_from_asks = orderbook.calc_avg_buy_from_asks
+calc_avg_sell_to_bids = orderbook.calc_avg_sell_to_bids
 
 
 def calc_spread_direction(
@@ -309,14 +255,9 @@ async def handle_spread_check(
         if opp.spread_percent < config.MIN_SPREAD:
             continue
 
-        logger.info(
-            "СПРЕД %s: %s -> %s | buy=%.6f sell=%.6f spread=%.3f%%",
-            opp.symbol,
-            opp.buy_exchange,
-            opp.sell_exchange,
-            opp.buy_price,
-            opp.sell_price,
-            opp.spread_percent,
+        terminal_output.print_inter_exchange_line(
+            f"СПРЕД {opp.symbol}: {opp.buy_exchange} -> {opp.sell_exchange} | "
+            f"buy={opp.buy_price:.6f} sell={opp.sell_price:.6f} spread={opp.spread_percent:.3f}%"
         )
 
         await database.log_arbitrage(
@@ -340,8 +281,8 @@ async def handle_spread_check(
         )
 
 
-async def run_scanner() -> None:
-    """Запускает по одному подключению на биржу (Binance и Bybit)."""
+async def run_inter_exchange_scanner() -> None:
+    """Запускает межбиржевой сканер (Binance <-> Bybit)."""
     store = OrderBookStore()
 
     last_check: Dict[str, float] = {}
@@ -373,3 +314,7 @@ async def run_scanner() -> None:
     )
 
     await asyncio.gather(*tasks)
+
+
+# Алиас для обратной совместимости
+run_scanner = run_inter_exchange_scanner

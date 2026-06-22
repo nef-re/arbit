@@ -1,5 +1,5 @@
 """
-Точка входа: настройка логирования, инициализация БД, запуск арбитражного сканера.
+Точка входа: межбиржевой и треугольный сканеры работают параллельно.
 """
 
 from __future__ import annotations
@@ -8,9 +8,13 @@ import asyncio
 import logging
 import sys
 
+import ccxt.pro as ccxtpro
+
 import config
 import database
 import scanner
+import triangle_scanner
+from network import create_http_session
 
 
 def setup_logging() -> None:
@@ -23,22 +27,18 @@ def setup_logging() -> None:
         datefmt="%Y-%m-%d %H:%M:%S",
     )
 
-    # Консоль
     console_handler = logging.StreamHandler(sys.stdout)
     console_handler.setFormatter(formatter)
     root.addHandler(console_handler)
 
-    # Файл
     file_handler = logging.FileHandler(config.LOG_FILE, encoding="utf-8")
     file_handler.setFormatter(formatter)
     root.addHandler(file_handler)
 
-    # Уменьшаем шум от ccxt
     logging.getLogger("ccxt").setLevel(logging.WARNING)
 
 
 def _warn_if_aiodns_installed() -> None:
-    """aiodns на Windows часто ломает DNS в aiohttp/ccxt при рабочем curl."""
     try:
         import aiodns  # noqa: F401
     except ImportError:
@@ -49,22 +49,51 @@ def _warn_if_aiodns_installed() -> None:
     )
 
 
+async def _count_triangle_routes() -> int:
+    """Быстрый подсчёт валидных треугольных маршрутов до запуска WebSocket."""
+    exchange = ccxtpro.binance({
+        "enableRateLimit": True,
+        "timeout": config.REQUEST_TIMEOUT_MS,
+        "options": {"defaultType": "spot"},
+        "session": create_http_session(),
+    })
+    try:
+        await exchange.load_markets()
+        return triangle_scanner.count_routes_from_markets(exchange.markets)
+    finally:
+        await exchange.close()
+
+
 async def main() -> None:
     setup_logging()
     logger = logging.getLogger(__name__)
     _warn_if_aiodns_installed()
 
-    logger.info("=== Арбитражный сканер Binance <-> Bybit ===")
-    logger.info("Пары: %s", ", ".join(config.SYMBOLS))
-    logger.info("MIN_SPREAD: %.2f%% | WORK_VOLUME: %.0f USDT", config.MIN_SPREAD, config.WORK_VOLUME_USDT)
-
     database.init_db()
-    logger.info("База данных инициализирована: %s", config.DB_PATH)
+
+    inter_pairs = len(config.SYMBOLS)
+    triangle_routes = await _count_triangle_routes()
+
+    logger.info("=== Арбитражный сканер ===")
+    logger.info("Межбиржевых пар (Binance <-> Bybit): %d — %s", inter_pairs, ", ".join(config.SYMBOLS))
+    logger.info("Валидных треугольных маршрутов (Binance spot): %d", triangle_routes)
+    logger.info(
+        "Пороги: MIN_SPREAD=%.2f%% | MIN_TRIANGLE_PROFIT=%.2f%% | "
+        "объёмы: %.0f / %.0f USDT",
+        config.MIN_SPREAD,
+        config.MIN_TRIANGLE_PROFIT,
+        config.WORK_VOLUME_USDT,
+        config.TRIANGLE_VOLUME_USDT,
+    )
+    logger.info("База данных: %s", config.DB_PATH)
 
     try:
-        await scanner.run_scanner()
+        await asyncio.gather(
+            scanner.run_inter_exchange_scanner(),
+            triangle_scanner.run_triangle_scanner(),
+        )
     except asyncio.CancelledError:
-        logger.info("Сканер остановлен")
+        logger.info("Сканеры остановлены")
     except KeyboardInterrupt:
         logger.info("Получен сигнал остановки")
 
